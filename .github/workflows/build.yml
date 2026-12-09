@@ -1,0 +1,101 @@
+name: Sealed iOS build
+run-name: Sealed iOS build ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Client-generated request ID
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: sealed-ios-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out encrypted inputs
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Open source in runner temporary storage
+        env:
+          SEALED_SOURCE_KEY: ${{ secrets.SEALED_SOURCE_KEY }}
+        run: |
+          umask 077
+          vault="$(mktemp -d "${RUNNER_TEMP}/sealed-ios.XXXXXXXX")"
+          printf 'BUILD_VAULT=%s\n' "$vault" >> "$GITHUB_ENV"
+          node tools/seal.cjs open-source source.enc "$vault/source.zip"
+          unset SEALED_SOURCE_KEY
+          mkdir "$vault/work" "$vault/sealed"
+          ditto -x -k "$vault/source.zip" "$vault/work"
+          rm -f "$vault/source.zip"
+
+      - name: Test and build inside the runner
+        id: xcode
+        run: |
+          umask 077
+          cd "$BUILD_VAULT/work/benfu-ios"
+          test_status=0
+          build_status=0
+          bash Tools/verify-macos.sh > "$BUILD_VAULT/tests.log" 2>&1 || test_status=$?
+          bash Tools/build-ipa.sh --unsigned > "$BUILD_VAULT/build.log" 2>&1 || build_status=$?
+          printf 'test=%s\nbuild=%s\n' "$test_status" "$build_status" > "$BUILD_VAULT/status.txt"
+          printf 'test=%s\nbuild=%s\n' "$test_status" "$build_status" >> "$GITHUB_OUTPUT"
+
+      - name: Encrypt IPA and test evidence
+        if: steps.xcode.outcome == 'success'
+        env:
+          BUILD_STATUS: ${{ steps.xcode.outputs.build }}
+        run: |
+          umask 077
+          project="$BUILD_VAULT/work/benfu-ios"
+          mkdir "$BUILD_VAULT/evidence"
+          cp "$BUILD_VAULT/"{tests.log,build.log,status.txt} "$BUILD_VAULT/evidence/"
+          for result in "$project"/output/*.xcresult; do
+            if [[ -d "$result" ]]; then ditto "$result" "$BUILD_VAULT/evidence/${result##*/}"; fi
+          done
+          ditto -c -k --norsrc --keepParent "$BUILD_VAULT/evidence" "$BUILD_VAULT/evidence.zip"
+          node tools/seal.cjs seal-artifact "$BUILD_VAULT/evidence.zip" "$BUILD_VAULT/sealed/evidence.zip.enc" recipient.pem
+          if [[ "$BUILD_STATUS" == 0 ]]; then
+            node tools/seal.cjs seal-artifact "$project/output/BenfuTuner-unsigned.ipa" "$BUILD_VAULT/sealed/BenfuTuner-unsigned.ipa.enc" recipient.pem
+          fi
+
+      - name: Upload encrypted files only
+        if: steps.xcode.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-ios-output
+          path: ${{ env.BUILD_VAULT }}/sealed/*.enc
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove temporary source and build files
+        if: always()
+        run: |
+          if [[ "${BUILD_VAULT:-}" == "${RUNNER_TEMP}/sealed-ios."* ]]; then
+            rm -rf -- "$BUILD_VAULT"
+          fi
+
+      - name: Report test and build status
+        if: always()
+        env:
+          TEST_STATUS: ${{ steps.xcode.outputs.test }}
+          BUILD_STATUS: ${{ steps.xcode.outputs.build }}
+        run: |
+          if [[ "$TEST_STATUS" != 0 || "$BUILD_STATUS" != 0 ]]; then
+            echo "::error::Xcode tests or build did not pass. Check the encrypted evidence artifact."
+            exit 1
+          fi
